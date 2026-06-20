@@ -11,7 +11,7 @@ This is a **pnpm + Turbo monorepo**. The toolchain is strict:
 - **pnpm** only — never npm or yarn. Version pinned to `pnpm@11.4.0`.
 - **Node 24** (`.nvmrc`).
 - **Bun 1.3.9+** — the server, orchestrator, router, and many test scripts run on Bun (`bun --version` to verify it's on PATH).
-- **OpenCode CLI** (`opencode`) on PATH; the embedded version is pinned in `constants.json` (currently `v1.15.12`).
+- **OpenCode CLI** (`opencode`) on PATH; the embedded version is pinned in `constants.json` (currently `v1.17.3`).
 - Desktop builds additionally need native build deps (Linux: WebKitGTK 4.1 dev packages).
 
 Install once per checkout: `pnpm install` (use `--frozen-lockfile` to match CI). `pnpm-workspace.yaml` enforces a `minimumReleaseAge` on dependencies, so newly-published packages are excluded from updates for ~3 days.
