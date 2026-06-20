@@ -21,6 +21,7 @@ import {
   Upload,
   Users,
 } from "lucide-react";
+import { toast } from "@/components/ui/sonner";
 
 import {
   Dialog,
@@ -35,17 +36,15 @@ import { t } from "@/i18n";
 import { saveInstalledSkillToOpenWorkOrg } from "@/app/lib/den-skills";
 import {
   buildDenAuthUrl,
-  createDenClient,
   DEFAULT_DEN_BASE_URL,
   readDenSettings,
-  type DenOrgSkillHubSummary,
-} from "../../../../app/lib/den";
+} from "@/app/lib/den";
 import type {
   DenOrgSkillCard,
   HubSkillCard,
   HubSkillRepo,
   SkillCard,
-} from "../../../../app/types";
+} from "@/app/types";
 import {
   modalNoticeErrorClass,
   modalNoticeSuccessClass,
@@ -54,18 +53,17 @@ import {
   pillSecondaryClass,
   surfaceCardClass,
   tagClass,
-} from "../../workspace/modal-styles";
+} from "@/react-app/domains/workspace/modal-styles";
 import { Button } from "@/components/ui/button";
-import { ConfirmModal } from "../../../design-system/modals/confirm-modal";
+import { ConfirmModal } from "@/react-app/design-system/modals/confirm-modal";
 import {
   SelectMenu,
   type SelectMenuOption,
-} from "../../../design-system/select-menu";
+} from "@/react-app/design-system/select-menu";
 
 type InstallResult = { ok: boolean; message: string };
 type SkillsFilter = "all" | "installed" | "cloud" | "hub";
 type CloudSkillInstallState = "available" | "installed" | "update" | "missing_local";
-type ToastTone = "info" | "success" | "warning" | "error";
 
 const pageTitleClass = "text-[28px] font-semibold tracking-[-0.5px] text-dls-text";
 const sectionTitleClass = "text-[15px] font-medium tracking-[-0.2px] text-dls-text";
@@ -127,7 +125,6 @@ export type SkillsViewProps = {
   accessHint?: string | null;
   extensions: SkillsExtensionsStore;
   onOpenLink: (url: string) => void;
-  onToast?: (input: { title: string; tone?: ToastTone }) => void;
   createSessionAndOpen: (initialPrompt?: string) => Promise<string | undefined> | string | void;
 };
 
@@ -146,9 +143,6 @@ type SkillsViewLocalState = {
   shareTeamError: string | null;
   shareTeamSuccess: string | null;
   sharePermissionChoice: string;
-  shareHubsLoading: boolean;
-  shareHubsError: string | null;
-  shareManageableHubs: DenOrgSkillHubSummary[];
   selectedSkill: SkillCard | null;
   selectedContent: string;
   selectedLoading: boolean;
@@ -163,10 +157,6 @@ type SkillsViewLocalState = {
 type SkillsViewLocalAction<K extends keyof SkillsViewLocalState = keyof SkillsViewLocalState> =
   | { type: "set"; key: K; value: SetStateAction<any> }
   | { type: "denSessionUpdated" }
-  | { type: "shareHubsStart" }
-  | { type: "shareHubsLoaded"; hubs: DenOrgSkillHubSummary[] }
-  | { type: "shareHubsFailed"; error: string }
-  | { type: "shareHubsDone" }
   | { type: "closeShare" }
   | { type: "openShare"; skill: SkillCard };
 
@@ -185,9 +175,6 @@ const initialSkillsViewLocalState: SkillsViewLocalState = {
   shareTeamError: null,
   shareTeamSuccess: null,
   sharePermissionChoice: "org",
-  shareHubsLoading: false,
-  shareHubsError: null,
-  shareManageableHubs: [],
   selectedSkill: null,
   selectedContent: "",
   selectedLoading: false,
@@ -219,14 +206,6 @@ function skillsViewLocalReducer(
         denUiTick: state.denUiTick + 1,
         cloudSessionNonce: state.cloudSessionNonce + 1,
       };
-    case "shareHubsStart":
-      return { ...state, shareHubsLoading: true, shareHubsError: null };
-    case "shareHubsLoaded":
-      return { ...state, shareManageableHubs: action.hubs };
-    case "shareHubsFailed":
-      return { ...state, shareHubsError: action.error, shareManageableHubs: [] };
-    case "shareHubsDone":
-      return { ...state, shareHubsLoading: false };
     case "closeShare":
       return {
         ...state,
@@ -235,8 +214,6 @@ function skillsViewLocalReducer(
         shareTeamError: null,
         shareTeamSuccess: null,
         sharePermissionChoice: "org",
-        shareHubsError: null,
-        shareManageableHubs: [],
       };
     case "openShare":
       return {
@@ -246,8 +223,6 @@ function skillsViewLocalReducer(
         shareTeamError: null,
         shareTeamSuccess: null,
         sharePermissionChoice: "org",
-        shareHubsError: null,
-        shareManageableHubs: [],
         cloudSessionNonce: state.cloudSessionNonce + 1,
       };
   }
@@ -274,9 +249,6 @@ export function SkillsView(props: SkillsViewProps) {
     shareTeamError,
     shareTeamSuccess,
     sharePermissionChoice,
-    shareHubsLoading,
-    shareHubsError,
-    shareManageableHubs,
     selectedSkill,
     selectedContent,
     selectedLoading,
@@ -311,13 +283,6 @@ export function SkillsView(props: SkillsViewProps) {
   const setInstallingSkillCreator = (value: SetStateAction<boolean>) => setLocal("installingSkillCreator", value);
   const setInstallingHubSkill = (value: SetStateAction<string | null>) => setLocal("installingHubSkill", value);
   const setInstallingCloudSkillId = (value: SetStateAction<string | null>) => setLocal("installingCloudSkillId", value);
-
-  const showToast = useCallback(
-    (title: string, tone: ToastTone = "info") => {
-      props.onToast?.({ title, tone });
-    },
-    [props],
-  );
 
   const maskError = useCallback(
     (value: unknown) =>
@@ -367,42 +332,6 @@ export function SkillsView(props: SkillsViewProps) {
     return null;
   }, [shareCloudSignedIn]);
 
-  useEffect(() => {
-    if (!shareTarget || !shareCloudSignedIn) return;
-
-    let cancelled = false;
-    void (async () => {
-      dispatchLocal({ type: "shareHubsStart" });
-      try {
-        const settings = readDenSettings();
-        const token = settings.authToken?.trim() ?? "";
-        if (!token) return;
-
-        let orgId = settings.activeOrgId?.trim() ?? "";
-        const client = createDenClient({ baseUrl: settings.baseUrl, token });
-        if (!orgId) {
-          const result = await client.listOrgs();
-          orgId = result.orgs[0]?.id ?? "";
-        }
-        if (!orgId) {
-          throw new Error(t("skills.share_team_choose_org"));
-        }
-        const hubs = await client.listOrgSkillHubSummaries(orgId);
-        if (cancelled) return;
-        dispatchLocal({ type: "shareHubsLoaded", hubs: hubs.filter((hub) => hub.canManage) });
-      } catch (error) {
-        if (cancelled) return;
-        dispatchLocal({ type: "shareHubsFailed", error: maskError(error) });
-      } finally {
-        if (!cancelled) dispatchLocal({ type: "shareHubsDone" });
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [maskError, shareCloudSignedIn, shareTarget]);
-
   const skills = extensions.skills();
   const hubSkills = extensions.hubSkills();
   const cloudOrgSkills = extensions.cloudOrgSkills();
@@ -449,11 +378,9 @@ export function SkillsView(props: SkillsViewProps) {
     if (!query) return cloudOrgSkills;
     return cloudOrgSkills.filter((skill) => {
       const description = skill.description ?? "";
-      const hub = skill.hubName ?? "";
       return (
         skill.title.toLowerCase().includes(query) ||
-        description.toLowerCase().includes(query) ||
-        hub.toLowerCase().includes(query)
+        description.toLowerCase().includes(query)
       );
     });
   }, [cloudOrgSkills, searchQuery]);
@@ -498,9 +425,8 @@ export function SkillsView(props: SkillsViewProps) {
     () => [
       { value: "private", label: t("skills.share_team_permission_private") },
       { value: "org", label: t("skills.share_team_permission_org") },
-      ...shareManageableHubs.map((hub) => ({ value: hub.id, label: hub.name })),
     ],
-    [shareManageableHubs],
+    [],
   );
 
   const shareModalSubtitle = t("skills.share_subtitle_team");
@@ -522,9 +448,8 @@ export function SkillsView(props: SkillsViewProps) {
 
   const resolveSharePermission = () => {
     const choice = sharePermissionChoice.trim();
-    if (!choice || choice === "org") return { shared: "org" as const, hubId: null as string | null };
-    if (choice === "private") return { shared: null, hubId: null as string | null };
-    return { shared: null, hubId: choice };
+    if (choice === "private") return { shared: null };
+    return { shared: "org" as const };
   };
 
   const closeShareLink = useCallback(() => {
@@ -535,12 +460,12 @@ export function SkillsView(props: SkillsViewProps) {
     (action: () => void | Promise<void>) => {
       if (props.busy) return;
       if (!props.canUseDesktopTools) {
-        showToast(t("skills.desktop_required"), "warning");
+        toast.warning(t("skills.desktop_required"));
         return;
       }
       void Promise.resolve(action());
     },
-    [props.busy, props.canUseDesktopTools, showToast],
+    [props.busy, props.canUseDesktopTools],
   );
 
   const refreshCatalogs = useCallback(() => {
@@ -553,20 +478,20 @@ export function SkillsView(props: SkillsViewProps) {
   const installSkillCreator = useCallback(async () => {
     if (props.busy || installingSkillCreator) return;
     if (!props.canInstallSkillCreator) {
-      showToast(props.accessHint ?? t("skills.host_only_error"), "warning");
+      toast.warning(props.accessHint ?? t("skills.host_only_error"));
       return;
     }
     setInstallingSkillCreator(true);
-    showToast(t("skills.installing_skill_creator"));
+    toast.info(t("skills.installing_skill_creator"));
     try {
       const result = await extensions.installSkillCreator();
-      showToast(result.message, "success");
+      toast.success(result.message);
     } catch (error) {
-      showToast(maskError(error), "error");
+      toast.error(maskError(error));
     } finally {
       setInstallingSkillCreator(false);
     }
-  }, [extensions, installingSkillCreator, maskError, props.accessHint, props.busy, props.canInstallSkillCreator, showToast]);
+  }, [extensions, installingSkillCreator, maskError, props.accessHint, props.busy, props.canInstallSkillCreator]);
 
   const installFromCloud = useCallback(
     async (skill: DenOrgSkillCard) => {
@@ -574,36 +499,40 @@ export function SkillsView(props: SkillsViewProps) {
       const state = cloudSkillInstallState(skill);
       if (state === "installed") return;
       setInstallingCloudSkillId(skill.id);
-      showToast(
+      toast.info(
         t(state === "update" ? "skills.cloud_updating" : "skills.cloud_installing", undefined, { title: skill.title }),
       );
       try {
         const result = await extensions.installCloudOrgSkill(skill);
-        showToast(result.message, result.ok ? "success" : "error");
+        if (result.ok) {
+          toast.success(result.message);
+        } else {
+          toast.error(result.message);
+        }
       } catch (error) {
-        showToast(maskError(error), "error");
+        toast.error(maskError(error));
       } finally {
         setInstallingCloudSkillId(null);
       }
     },
-    [cloudSkillInstallState, extensions, installingCloudSkillId, maskError, props.busy, showToast],
+    [cloudSkillInstallState, extensions, installingCloudSkillId, maskError, props.busy],
   );
 
   const installFromHub = useCallback(
     async (skill: HubSkillCard) => {
       if (props.busy || installingHubSkill) return;
       setInstallingHubSkill(skill.name);
-      showToast(`${t("skills.installing_prefix")} ${skill.name}...`);
+      toast.info(`${t("skills.installing_prefix")} ${skill.name}...`);
       try {
         const result = await extensions.installHubSkill(skill.name);
-        showToast(result.message, "success");
+        toast.success(result.message);
       } catch (error) {
-        showToast(maskError(error), "error");
+        toast.error(maskError(error));
       } finally {
         setInstallingHubSkill(null);
       }
     },
-    [extensions, installingHubSkill, maskError, props.busy, showToast],
+    [extensions, installingHubSkill, maskError, props.busy],
   );
 
   const handleNewSkill = useCallback(async () => {
@@ -644,7 +573,6 @@ export function SkillsView(props: SkillsViewProps) {
       const { orgName, orgId } = await saveInstalledSkillToOpenWorkOrg({
         skillText: skill.content,
         shared: sharing.shared,
-        skillHubId: sharing.hubId,
       });
       setShareTeamSuccess(t("skills.share_team_uploaded_success", undefined, { org: orgName }));
       window.dispatchEvent(
@@ -924,7 +852,7 @@ export function SkillsView(props: SkillsViewProps) {
                             event.preventDefault();
                             event.stopPropagation();
                             if (props.busy || !props.canUseDesktopTools) {
-                              if (!props.canUseDesktopTools) showToast(t("skills.desktop_required"), "warning");
+                              if (!props.canUseDesktopTools) toast.warning(t("skills.desktop_required"));
                               return;
                             }
                             setUninstallTarget(skill);
@@ -1014,10 +942,9 @@ export function SkillsView(props: SkillsViewProps) {
                                 <p className="mt-2 line-clamp-2 text-[13px] leading-relaxed text-dls-secondary">{skill.description}</p>
                               ) : null}
                               <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-dls-secondary">
-                                {skill.hubName ? <span className={tagClass}>{t("skills.cloud_hub_label", undefined, { name: skill.hubName })}</span> : null}
                                 {skill.shared === "org" ? <span className={tagClass}>{t("skills.cloud_shared_org")}</span> : null}
                                 {skill.shared === "public" ? <span className={tagClass}>{t("skills.cloud_shared_public")}</span> : null}
-                                {skill.shared === null && !skill.hubName ? <span className={tagClass}>{t("skills.cloud_shared_private")}</span> : null}
+                                {skill.shared === null ? <span className={tagClass}>{t("skills.cloud_shared_private")}</span> : null}
                                 {installedName ? <span className={tagClass}>{t("skills.cloud_installed_as", undefined, { name: installedName })}</span> : null}
                                 {state === "installed" ? <span className={tagClass}>{t("skills.cloud_status_installed")}</span> : null}
                                 {state === "update" ? <span className={tagClass}>{t("skills.cloud_status_update")}</span> : null}
@@ -1283,7 +1210,6 @@ export function SkillsView(props: SkillsViewProps) {
                 </div>
                 {shareTeamError?.trim() ? <div className={`mt-4 ${modalNoticeErrorClass}`}>{shareTeamError}</div> : null}
                 {shareTeamSuccess?.trim() ? <div className={`mt-4 ${modalNoticeSuccessClass}`}>{shareTeamSuccess}</div> : null}
-                {shareHubsError?.trim() ? <div className={`mt-4 ${modalNoticeErrorClass}`}>{shareHubsError}</div> : null}
                 {shareCloudSignedIn && shareTeamDisabledReason?.trim() ? (
                   <div className="mt-4 text-[12px] text-dls-secondary">{shareTeamDisabledReason}</div>
                 ) : null}
@@ -1299,12 +1225,6 @@ export function SkillsView(props: SkillsViewProps) {
                       onChange={setSharePermissionChoice}
                       disabled={shareTeamBusy || Boolean(shareTeamSuccess?.trim())}
                     />
-                  </div>
-                ) : null}
-                {shareCloudSignedIn && shareHubsLoading ? (
-                  <div className="mt-3 flex items-center gap-2 text-[12px] text-dls-secondary">
-                    <Loader2 size={14} className="animate-spin" />
-                    {t("skills.share_team_hubs_loading")}
                   </div>
                 ) : null}
                 <button

@@ -3,6 +3,8 @@ import { contextBridge, ipcRenderer } from "electron";
 const NATIVE_DEEP_LINK_EVENT = "openwork:deep-link-native";
 const NATIVE_MENU_OPEN_SETTINGS_EVENT = "openwork:native-menu:open-settings";
 const NATIVE_MENU_TOGGLE_SIDEBAR_EVENT = "openwork:native-menu:toggle-sidebar";
+const NATIVE_MENU_CHECK_UPDATES_EVENT = "openwork:native-menu:check-updates";
+const NATIVE_MENU_ZOOM_EVENT = "openwork:native-menu:zoom";
 
 function normalizePlatform(value) {
   if (value === "darwin" || value === "linux") return value;
@@ -105,6 +107,7 @@ contextBridge.exposeInMainWorld("__OPENWORK_ELECTRON__", {
   browser: {
     show(bounds) { return ipcRenderer.invoke("openwork:browser:show", bounds); },
     hide() { return ipcRenderer.invoke("openwork:browser:hide"); },
+    openUrl(url, provider) { return ipcRenderer.invoke("openwork:browser:openUrl", url, provider); },
     navigate(url) { return ipcRenderer.invoke("openwork:browser:navigate", url); },
     back() { return ipcRenderer.invoke("openwork:browser:back"); },
     forward() { return ipcRenderer.invoke("openwork:browser:forward"); },
@@ -117,6 +120,8 @@ contextBridge.exposeInMainWorld("__OPENWORK_ELECTRON__", {
     selectTab(tabId) { return ipcRenderer.invoke("openwork:browser:selectTab", tabId); },
     reorderTabs(tabIds) { return ipcRenderer.invoke("openwork:browser:reorderTabs", tabIds); },
     listTabs() { return ipcRenderer.invoke("openwork:browser:listTabs"); },
+    setProxy(proxy) { return ipcRenderer.invoke("openwork:browser:setProxy", proxy); },
+    getProxy() { return ipcRenderer.invoke("openwork:browser:getProxy"); },
     showTabContextMenu(tabId, point) { return ipcRenderer.invoke("openwork:browser:tabContextMenu", tabId, point); },
     destroy() { return ipcRenderer.invoke("openwork:browser:destroy"); },
     onStateChange(callback) {
@@ -133,6 +138,22 @@ contextBridge.exposeInMainWorld("__OPENWORK_ELECTRON__", {
       const handler = () => callback();
       ipcRenderer.on("openwork:browser:panel-closed", handler);
       return () => ipcRenderer.removeListener("openwork:browser:panel-closed", handler);
+    },
+  },
+  terminal: {
+    create(options) { return ipcRenderer.invoke("openwork:terminal:create", options); },
+    write(terminalId, data) { return ipcRenderer.invoke("openwork:terminal:write", terminalId, data); },
+    resize(terminalId, cols, rows) { return ipcRenderer.invoke("openwork:terminal:resize", terminalId, cols, rows); },
+    kill(terminalId) { return ipcRenderer.invoke("openwork:terminal:kill", terminalId); },
+    onData(callback) {
+      const handler = (_event, payload) => callback(payload);
+      ipcRenderer.on("openwork:terminal:data", handler);
+      return () => ipcRenderer.removeListener("openwork:terminal:data", handler);
+    },
+    onExit(callback) {
+      const handler = (_event, payload) => callback(payload);
+      ipcRenderer.on("openwork:terminal:exit", handler);
+      return () => ipcRenderer.removeListener("openwork:terminal:exit", handler);
     },
   },
   meta: {
@@ -155,6 +176,16 @@ ipcRenderer.on(NATIVE_MENU_OPEN_SETTINGS_EVENT, () => {
 ipcRenderer.on(NATIVE_MENU_TOGGLE_SIDEBAR_EVENT, () => {
   if (typeof window === "undefined") return;
   window.dispatchEvent(new Event(NATIVE_MENU_TOGGLE_SIDEBAR_EVENT));
+});
+
+ipcRenderer.on(NATIVE_MENU_CHECK_UPDATES_EVENT, () => {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new Event(NATIVE_MENU_CHECK_UPDATES_EVENT));
+});
+
+ipcRenderer.on(NATIVE_MENU_ZOOM_EVENT, (_event, action) => {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(NATIVE_MENU_ZOOM_EVENT, { detail: action }));
 });
 
 if (!applyShellDocumentMarkers() && typeof document !== "undefined") {

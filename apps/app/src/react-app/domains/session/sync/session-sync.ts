@@ -1,14 +1,23 @@
 import type { UIMessage } from "ai";
-import type { Part, PermissionRequest, QuestionRequest, SessionStatus, Todo } from "@opencode-ai/sdk/v2/client";
+import type { FilePart, Part, PermissionRequest, PermissionV2Request, QuestionRequest, Session, SessionStatus, Todo } from "@opencode-ai/sdk/v2/client";
 
 import { getReactQueryClient } from "../../../infra/query-client";
+import { captureAnalyticsEvent, takeTaskRunStart } from "@/app/lib/analytics";
+import { trackTaskCompleted, trackTaskFailed } from "@/app/lib/den-telemetry";
 import { createClient } from "@/app/lib/opencode";
-import { normalizeEvent, safeStringify } from "@/app/utils";
+import { normalizeEvent } from "@/app/utils";
 import { SYNTHETIC_SESSION_ERROR_MESSAGE_PREFIX, type OpencodeEvent, type PendingPermission, type PendingQuestion } from "@/app/types";
 import { createSessionErrorUIMessage, describeOpencodeSessionError, snapshotToUIMessages } from "./usechat-adapter";
+import {
+  parseDynamicToolUIPart,
+  parseStructuredOutputUIPart,
+  STRUCTURED_OUTPUT_TOOL,
+} from "./parse-tool-parts";
 import type { OpenworkSessionSnapshot } from "@/app/lib/openwork-server";
-import { reconcileTranscriptMessages } from "./transcript-reconcile";
-import { useSessionActivityStore } from "../status/session-activity-store";
+import { applyRevertCursor, reconcileTranscriptMessages } from "./transcript-reconcile";
+import {
+  useSessionActivityStore,
+} from "../status/session-activity-store";
 
 type SyncOptions = {
   workspaceId: string;
@@ -18,7 +27,7 @@ type SyncOptions = {
   onSessionStatus?: (update: { sessionId: string; status: SessionStatus }) => void;
 };
 
-export type PendingDelta = {
+type PendingDelta = {
   sessionId: string;
   messageId: string;
   partId: string;
@@ -50,6 +59,8 @@ const syncs = new Map<string, SyncEntry>();
 const retainedSessionTtlMs = 10 * 60_000;
 const idleRetainedSessionTtlMs = 10_000;
 
+export const snapshotKey = (workspaceId: string, sessionId: string) =>
+  ["react-session-snapshot", workspaceId, sessionId] as const;
 export const transcriptKey = (workspaceId: string, sessionId: string) =>
   ["react-session-transcript", workspaceId, sessionId] as const;
 export const statusKey = (workspaceId: string, sessionId: string) =>
@@ -197,8 +208,52 @@ function releaseRetainedSessionSoon(input: SyncOptions, entry: SyncEntry, sessio
   retainSession(input, entry, sessionId, idleRetainedSessionTtlMs);
 }
 
-function withReceivedAt(permission: PermissionRequest, receivedAt: number): PendingPermission {
-  return { ...permission, receivedAt };
+type PermissionSeed = PermissionRequest | PermissionV2Request;
+
+function isV2PermissionRequest(permission: PermissionSeed): permission is PermissionV2Request {
+  return "action" in permission;
+}
+
+function legacyPermissionWithReceivedAt(permission: PermissionRequest, receivedAt: number): PendingPermission {
+  return { ...permission, receivedAt, protocol: "legacy" };
+}
+
+function v2PermissionKind(action: string): string {
+  if (action === "external_directory") return "external_directory";
+  if (action.endsWith(".external_directory")) return "external_directory";
+  if (action === "file.read") return "read";
+  if (action === "file.edit" || action === "file.write") return "edit";
+  return action;
+}
+
+function v2PermissionWithReceivedAt(permission: PermissionV2Request, receivedAt: number): PendingPermission {
+  const metadata: Record<string, unknown> = {
+    ...(permission.metadata ?? {}),
+    action: permission.action,
+  };
+  if (permission.save?.length) metadata.save = permission.save.join(", ");
+  return {
+    id: permission.id,
+    sessionID: permission.sessionID,
+    permission: v2PermissionKind(permission.action),
+    patterns: permission.resources,
+    metadata,
+    always: permission.save ?? [],
+    ...(permission.source ? { tool: { messageID: permission.source.messageID, callID: permission.source.callID } } : {}),
+    receivedAt,
+    protocol: "v2",
+    v2: {
+      action: permission.action,
+      resources: permission.resources,
+      ...(permission.save ? { save: permission.save } : {}),
+    },
+  };
+}
+
+function permissionWithReceivedAt(permission: PermissionSeed, receivedAt: number): PendingPermission {
+  return isV2PermissionRequest(permission)
+    ? v2PermissionWithReceivedAt(permission, receivedAt)
+    : legacyPermissionWithReceivedAt(permission, receivedAt);
 }
 
 function questionWithReceivedAt(question: QuestionRequest, receivedAt: number): PendingQuestion {
@@ -216,7 +271,7 @@ function sortQuestions(a: PendingQuestion, b: PendingQuestion) {
 export function seedPermissionState(
   workspaceId: string,
   sessionId: string,
-  permissions: PermissionRequest[],
+  permissions: PermissionSeed[],
   options: { snapshotStartedAt?: number } = {},
 ) {
   useSessionActivityStore.getState().replaceWaitingRequests(
@@ -230,7 +285,7 @@ export function seedPermissionState(
   queryClient.setQueryData<PendingPermission[]>(permissionKey(workspaceId, sessionId), (current = []) => {
     const receivedAtById = new Map(current.map((permission) => [permission.id, permission.receivedAt]));
     const seeded = permissions.flatMap((permission) =>
-      permission.sessionID === sessionId ? [withReceivedAt(permission, receivedAtById.get(permission.id) ?? now)] : [],
+      permission.sessionID === sessionId ? [permissionWithReceivedAt(permission, receivedAtById.get(permission.id) ?? now)] : [],
     );
     const seededIds = new Set(seeded.map((permission) => permission.id));
     const snapshotStartedAt = options.snapshotStartedAt;
@@ -280,10 +335,6 @@ export function seedQuestionState(
     return [...seeded, ...liveAfterSnapshot].sort(sortQuestions);
   });
 }
-
-type FilePart = Extract<Part, { type: "file" }>;
-
-const STRUCTURED_OUTPUT_TOOL = "StructuredOutput";
 
 function fileProviderMetadata(part: FilePart) {
   if (part.source) {
@@ -355,48 +406,9 @@ function toUIPart(part: Part): UIMessage["parts"][number] | null {
   }
   if (part.type === "tool") {
     if (part.tool === STRUCTURED_OUTPUT_TOOL) {
-      if (part.state.status === "error") return null;
-      const text = safeStringify(part.state.input);
-      if (text === "{}" && part.state.status !== "completed") return null;
-      let state: "done" | "streaming" = "streaming";
-      if (part.state.status === "completed") state = "done";
-      return {
-        type: "text",
-        text,
-        state,
-        providerMetadata: { opencode: { partId: `structured-output-${part.callID}`, toolPartId: part.id } },
-      };
+      return parseStructuredOutputUIPart(part);
     }
-    if (part.state.status === "error") {
-      return {
-        type: "dynamic-tool",
-        toolName: part.tool,
-        toolCallId: part.callID,
-        state: "output-error",
-        input: part.state.input,
-        errorText: part.state.error,
-        callProviderMetadata: { opencode: { partId: part.id } },
-      };
-    }
-    if (part.state.status === "completed") {
-      return {
-        type: "dynamic-tool",
-        toolName: part.tool,
-        toolCallId: part.callID,
-        state: "output-available",
-        input: part.state.input,
-        output: part.state.output,
-        callProviderMetadata: { opencode: { partId: part.id } },
-      };
-    }
-    return {
-      type: "dynamic-tool",
-      toolName: part.tool,
-      toolCallId: part.callID,
-      state: "input-available",
-      input: part.state.input,
-      callProviderMetadata: { opencode: { partId: part.id } },
-    };
+    return parseDynamicToolUIPart(part);
   }
   if (part.type === "agent") {
     return {
@@ -584,6 +596,18 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
     const update = getSessionUpdatedInfo(event);
     if (!update) return;
     if (!isTrackedSession(entry, update.sessionId)) return;
+    // Keep the cached snapshot's revert cursor in sync with the server. The
+    // renderer derives the visible transcript from this cursor, so a revert
+    // (or its cleanup on the next prompt) must reach the snapshot cache or
+    // the transcript stays frozen on stale history.
+    queryClient.setQueryData<OpenworkSessionSnapshot>(
+      snapshotKey(workspaceId, update.sessionId),
+      (current) => {
+        if (!current) return current;
+        const revert = (update.info as { revert?: OpenworkSessionSnapshot["session"]["revert"] }).revert;
+        return { ...current, session: { ...current.session, revert } };
+      },
+    );
     for (const listener of entry.sessionUpdatedListeners) listener(update);
     return;
   }
@@ -598,9 +622,16 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
   if (event.type === "session.error") {
     const sessionId = sessionIdFromProperties(event.properties);
     if (sessionId) {
-      useSessionActivityStore.getState().setError(workspaceId, sessionId);
+      const errorText = describeOpencodeSessionError(sessionErrorFromProperties(event.properties));
+      const runStartedAt = takeTaskRunStart(sessionId);
+      if (runStartedAt !== null) {
+        captureAnalyticsEvent("task_run_errored", {
+          duration_ms: Date.now() - runStartedAt,
+        });
+        trackTaskFailed(sessionId, Date.now() - runStartedAt);
+      }
+      useSessionActivityStore.getState().setError(workspaceId, sessionId, errorText);
       if (isTrackedSession(entry, sessionId)) {
-        const errorText = describeOpencodeSessionError(sessionErrorFromProperties(event.properties));
         queryClient.setQueryData<UIMessage[]>(transcriptKey(workspaceId, sessionId), (current = []) => {
           // Key the error to the latest assistant turn so it lands beside the
           // turn that failed and a later turn's error becomes its own message
@@ -657,7 +688,7 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
     const receivedAt = Date.now();
     queryClient.setQueryData<PendingPermission[]>(permissionKey(workspaceId, permission.sessionID), (current = []) => {
       const existing = current.find((item) => item.id === permission.id);
-      const next = withReceivedAt(permission, existing?.receivedAt ?? receivedAt);
+      const next = permissionWithReceivedAt(permission, existing?.receivedAt ?? receivedAt);
       if (existing) {
         return current.map((item) => (item.id === permission.id ? next : item)).sort(sortPermissions);
       }
@@ -666,7 +697,24 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
     return;
   }
 
-  if (event.type === "permission.replied") {
+  if (event.type === "permission.v2.asked") {
+    const permission = event.properties as PermissionV2Request;
+    if (!permission?.id || !permission.sessionID) return;
+    useSessionActivityStore.getState().setWaitingRequest(workspaceId, permission.sessionID, "permission", permission.id, true);
+    if (!isTrackedSession(entry, permission.sessionID)) return;
+    const receivedAt = Date.now();
+    queryClient.setQueryData<PendingPermission[]>(permissionKey(workspaceId, permission.sessionID), (current = []) => {
+      const existing = current.find((item) => item.id === permission.id);
+      const next = permissionWithReceivedAt(permission, existing?.receivedAt ?? receivedAt);
+      if (existing) {
+        return current.map((item) => (item.id === permission.id ? next : item)).sort(sortPermissions);
+      }
+      return [...current, next].sort(sortPermissions);
+    });
+    return;
+  }
+
+  if (event.type === "permission.replied" || event.type === "permission.v2.replied") {
     const props = (event.properties ?? {}) as { sessionID?: string; requestID?: string };
     if (!props.sessionID || !props.requestID) return;
     useSessionActivityStore.getState().setWaitingRequest(workspaceId, props.sessionID, "permission", props.requestID, false);
@@ -724,6 +772,26 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
     } satisfies UIMessage;
     queryClient.setQueryData<UIMessage[]>(transcriptKey(workspaceId, info.sessionID), (current = []) =>
       upsertMessage(current, next),
+    );
+    return;
+  }
+
+  if (event.type === "message.removed") {
+    // Revert cleanup (and explicit message deletion) removes messages
+    // server-side; drop them from both the live transcript cache and the
+    // cached snapshot so they can't be resurrected by later merges.
+    const props = (event.properties ?? {}) as { sessionID?: string; messageID?: string };
+    if (!props.sessionID || !props.messageID) return;
+    if (!isTrackedSession(entry, props.sessionID)) return;
+    queryClient.setQueryData<UIMessage[]>(transcriptKey(workspaceId, props.sessionID), (current = []) =>
+      current.filter((message) => message.id !== props.messageID),
+    );
+    queryClient.setQueryData<OpenworkSessionSnapshot>(
+      snapshotKey(workspaceId, props.sessionID),
+      (current) => {
+        if (!current) return current;
+        return { ...current, messages: current.messages.filter((message) => message.info.id !== props.messageID) };
+      },
     );
     return;
   }
@@ -819,6 +887,15 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
   if (event.type === "session.idle") {
     const props = (event.properties ?? {}) as { sessionID?: string };
     if (!props.sessionID) return;
+    // Only emits for runs this client instrumented (markTaskRunStart in the
+    // send path); also dedupes idle events from multiple workspace syncs.
+    const runStartedAt = takeTaskRunStart(props.sessionID);
+    if (runStartedAt !== null) {
+      captureAnalyticsEvent("task_run_completed", {
+        duration_ms: Date.now() - runStartedAt,
+      });
+      trackTaskCompleted(props.sessionID, Date.now() - runStartedAt);
+    }
     useSessionActivityStore.getState().setRunStatus(workspaceId, props.sessionID, idleStatus);
     const tracked = isTrackedSession(entry, props.sessionID);
     if (tracked) queryClient.setQueryData(statusKey(workspaceId, props.sessionID), idleStatus);
@@ -1051,14 +1128,44 @@ export function seedSessionState(workspaceId: string, snapshot: OpenworkSessionS
     assistantOutputAfterLatestUser(incoming),
   );
 
-  queryClient.setQueryData(key, reconcileTranscriptMessages({
-    currentMessages: existing ?? [],
-    snapshotMessages: incoming,
-    reason: "snapshot",
-  }));
+  // The snapshot's revert cursor is authoritative: messages at/after it are
+  // reverted server-side, so the cache must not keep them alive (a later
+  // merge would resurrect them once the server deletes them on next prompt).
+  queryClient.setQueryData(key, applyRevertCursor(
+    reconcileTranscriptMessages({
+      currentMessages: existing ?? [],
+      snapshotMessages: incoming,
+      reason: "snapshot",
+    }),
+    snapshot.session.revert?.messageID ?? null,
+  ));
 
   queryClient.setQueryData(statusKey(workspaceId, snapshot.session.id), snapshot.status);
   queryClient.setQueryData(todoKey(workspaceId, snapshot.session.id), snapshot.todos);
+}
+
+/**
+ * Apply a server-confirmed revert to the local session caches.
+ *
+ * `session.revert` only reaches the renderer through the snapshot cache, so
+ * after a successful `session.revert` call this stamps the returned revert
+ * cursor into the cached snapshot, truncates the live transcript cache, and
+ * refetches the snapshot to pick up the server's post-revert truth. Without
+ * this the UI keeps rendering the old transcript until a full reload.
+ */
+export function applySessionRevert(workspaceId: string, session: Session) {
+  const queryClient = getReactQueryClient();
+  const revertMessageId = session.revert?.messageID ?? null;
+
+  queryClient.setQueryData<OpenworkSessionSnapshot>(
+    snapshotKey(workspaceId, session.id),
+    (current) => (current ? { ...current, session: { ...current.session, revert: session.revert } } : current),
+  );
+  queryClient.setQueryData<UIMessage[]>(
+    transcriptKey(workspaceId, session.id),
+    (current = []) => applyRevertCursor(current, revertMessageId),
+  );
+  void queryClient.invalidateQueries({ queryKey: snapshotKey(workspaceId, session.id) });
 }
 
 export function trackWorkspaceSessionSync(input: SyncOptions, sessionId: string | null | undefined) {

@@ -1,7 +1,7 @@
 import type { UIMessage } from "ai";
 
 type OpenTargetKind = "url" | "file";
-export type OpenTargetPreview = "browser" | "markdown" | "sheet" | "image" | "pdf" | "html" | "text" | "external";
+export type OpenTargetPreview = "browser" | "markdown" | "sheet" | "slides" | "image" | "pdf" | "html" | "text" | "external";
 
 export interface TextData {
   kind: "text";
@@ -34,8 +34,11 @@ const WORKSPACE_ID_PREFIX_PATTERN = /^workspace\/(?:ws_[^/]+|\d+|[0-9a-f-]{6,})\
 const FILE_PATTERN = /(?:^|[\s"'`([{])((?:\.{1,2}[/\\]|~[/\\]|[/\\])?[\w.\-]+(?:[/\\][\w.\-]+)+\.[a-z][a-z0-9]{0,9}|[\w.\-]+\.[a-z][a-z0-9]{0,9})/gi;
 const URL_PATTERN = /https?:\/\/[^\s)\]}>"'`]+/gi;
 const SOCKET_PATTERN = /(?:ws|wss):\/\/[^\s)\]}>"'`]+/gi;
-const ARTIFACT_FILE_PREVIEWS = new Set<OpenTargetPreview>(["markdown", "sheet", "image", "pdf", "html"]);
+const SIDEBAR_ARTIFACT_FILE_PREVIEWS = new Set<OpenTargetPreview>(["markdown", "sheet", "slides", "image", "pdf", "html"]);
+const MARKDOWN_LINK_PATTERN = /\[([^\]\n]+)\]\(([^)\s]+)\)/g;
+const ASSISTANT_ARTIFACT_MENTION_PATTERN = /\b(?:artifact|created|deck|deliverable|exported|file|generated|opened|presentation|saved|slides?|updated|wrote)\b/i;
 const DISCOVERY_TOOL_NAMES = new Set(["glob", "grep", "search", "find"]);
+const ARTIFACT_METADATA_TOOL_NAMES = new Set(["openwork_extension_call"]);
 const WRITE_TOOL_NAMES = new Set([
   "apply_patch",
   "edit",
@@ -50,6 +53,7 @@ const WRITE_TOOL_NAMES = new Set([
 const FILE_METADATA_KEYS = ["path", "file", "filePath", "filepath"];
 const PATCH_FILE_PATTERN = /^\*\*\* (?:Add File|Update File):\s*(.+)$/gmi;
 const PATCH_MOVE_TO_PATTERN = /^\*\*\* Move to:\s*(.+)$/gmi;
+const URI_PATTERN = /^(?:https?|wss?|file):\/\//i;
 
 type DeriveOpenTargetsOptions = {
   includeFileMentions?: boolean;
@@ -80,11 +84,24 @@ function classifyOpenTarget(value: string, kind: OpenTargetKind): OpenTargetPrev
   const ext = extname(value);
   if ([".md", ".markdown", ".mdx"].includes(ext)) return "markdown";
   if ([".csv", ".tsv", ".xlsx", ".xls", ".ods"].includes(ext)) return "sheet";
+  if ([".ppt", ".pptx", ".pptm", ".pot", ".potx", ".odp", ".key", ".sxi"].includes(ext)) return "slides";
   if ([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"].includes(ext)) return "image";
   if (ext === ".pdf") return "pdf";
   if ([".html", ".htm"].includes(ext)) return "html";
   if ([".txt", ".log", ".json", ".jsonc", ".yaml", ".yml", ".toml", ".xml", ".ts", ".tsx", ".js", ".jsx", ".css", ".scss"].includes(ext)) return "text";
   return "external";
+}
+
+function shouldScanAssistantFileMentions(text: string) {
+  return ASSISTANT_ARTIFACT_MENTION_PATTERN.test(text);
+}
+
+function textWithoutRedundantMarkdownLinkLabels(text: string) {
+  return text.replace(MARKDOWN_LINK_PATTERN, (match, label: string, href: string) => {
+    const cleanLabel = label.trim();
+    const cleanHref = href.trim();
+    return cleanLabel === basename(cleanHref) ? `[](${cleanHref})` : match;
+  });
 }
 
 function targetFromFile(path: string, confidence: number, reason: string): OpenTarget | null {
@@ -131,11 +148,15 @@ function addTarget(map: Map<string, OpenTarget>, target: OpenTarget | null) {
 }
 
 function isArtifactTarget(target: OpenTarget) {
-  return target.kind === "url" || ARTIFACT_FILE_PREVIEWS.has(target.preview);
+  return target.kind === "url" || target.kind === "file";
 }
 
 export function isCollectibleArtifactTarget(target: OpenTarget) {
-  return target.kind === "file" && target.exists === true && ARTIFACT_FILE_PREVIEWS.has(target.preview);
+  return target.kind === "file" && target.exists === true && SIDEBAR_ARTIFACT_FILE_PREVIEWS.has(target.preview);
+}
+
+export function isOpenableFileTarget(target: OpenTarget) {
+  return target.kind === "file" && target.exists === true;
 }
 
 export function isLocalhostBrowserTarget(target: OpenTarget) {
@@ -157,22 +178,39 @@ function scanText(
     return;
   }
 
+  let scanValue = text;
+
+  MARKDOWN_LINK_PATTERN.lastIndex = 0;
+  for (const match of text.matchAll(MARKDOWN_LINK_PATTERN)) {
+    const href = match[2];
+    if (!href) continue;
+    if (/^(?:https?|wss?):\/\//i.test(href)) {
+      addTarget(map, targetFromUrl(href, confidence, reason));
+    } else if (options.includeFiles) {
+      addTarget(map, targetFromFile(href, confidence, reason));
+    }
+  }
+
+  if (options.includeFiles) {
+    scanValue = textWithoutRedundantMarkdownLinkLabels(text);
+  }
+
   URL_PATTERN.lastIndex = 0;
 
-  for (const match of text.matchAll(URL_PATTERN)) {
+  for (const match of scanValue.matchAll(URL_PATTERN)) {
     if (match[0]) addTarget(map, targetFromUrl(match[0], confidence, reason));
   }
 
   SOCKET_PATTERN.lastIndex = 0;
 
-  for (const match of text.matchAll(SOCKET_PATTERN)) {
+  for (const match of scanValue.matchAll(SOCKET_PATTERN)) {
     if (match[0]) addTarget(map, targetFromUrl(match[0], confidence, reason));
   }
 
   if (!options.includeFiles) return;
 
   FILE_PATTERN.lastIndex = 0;
-  for (const match of text.matchAll(FILE_PATTERN)) {
+  for (const match of scanValue.matchAll(FILE_PATTERN)) {
     if (match[1]) addTarget(map, targetFromFile(match[1], confidence, reason));
   }
 }
@@ -193,6 +231,10 @@ function isWriteTool(toolName: string) {
   return WRITE_TOOL_NAMES.has(normalizedToolName(toolName));
 }
 
+function isArtifactMetadataTool(toolName: string) {
+  return ARTIFACT_METADATA_TOOL_NAMES.has(normalizedToolName(toolName));
+}
+
 function collectFileMetadataValues(value: unknown) {
   if (!isObject(value)) return [];
   const values: string[] = [];
@@ -207,6 +249,11 @@ function collectFileMetadataValues(value: unknown) {
     }
   }
   return values;
+}
+
+function collectNestedFileMetadataValues(value: unknown) {
+  if (!isObject(value)) return [];
+  return [value, value.result].flatMap(collectFileMetadataValues);
 }
 
 function collectPatchFileValues(value: unknown) {
@@ -238,8 +285,20 @@ export function deriveOpenTargets(messages: UIMessage[], options: DeriveOpenTarg
     for (const part of message.parts) {
       if (part.type === "text" && typeof part.text === "string") {
         scanText(targets, part.text, message.role === "assistant" ? 65 : 40, "message", {
-          includeFiles: options.includeFileMentions === true,
+          includeFiles: options.includeFileMentions === true || (message.role === "assistant" && shouldScanAssistantFileMentions(part.text)),
         });
+        continue;
+      }
+
+      if (part.type === "source-document") {
+        addTarget(
+          targets,
+          part.filename
+            ? targetFromFile(part.filename, 95, "attachment source")
+            : URI_PATTERN.test(part.title)
+              ? targetFromUrl(part.title, 95, "attachment source")
+              : targetFromFile(part.title, 95, "attachment source"),
+        );
         continue;
       }
 
@@ -249,6 +308,7 @@ export function deriveOpenTargets(messages: UIMessage[], options: DeriveOpenTarg
 
       const discoveryTool = isDiscoveryTool(part.toolName);
       const writeTool = isWriteTool(part.toolName);
+      const artifactMetadataTool = isArtifactMetadataTool(part.toolName);
 
       if (writeTool) {
         addFileValues(
@@ -261,6 +321,15 @@ export function deriveOpenTargets(messages: UIMessage[], options: DeriveOpenTarg
         if (typeof part.output === "string") {
           scanText(targets, part.output, 90, "write tool output", { includeFiles: true });
         }
+      }
+
+      if (artifactMetadataTool) {
+        addFileValues(
+          targets,
+          [part.input, part.output].flatMap(collectNestedFileMetadataValues),
+          95,
+          "artifact tool metadata",
+        );
       }
 
       if (!discoveryTool) {

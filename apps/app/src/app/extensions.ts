@@ -1,4 +1,6 @@
-import type { ReloadReason } from "./types";
+// Owned here: reload vocabulary is part of the extension manifest contract.
+// types.ts re-exports it for the rest of the app.
+export type ReloadReason = "plugins" | "skills" | "mcp" | "config" | "agents" | "commands";
 
 export type OpenWorkExtensionSourceFormat =
   | "openwork-builtin"
@@ -158,7 +160,6 @@ export const BUILT_IN_OPENWORK_EXTENSION_MANIFESTS: OpenWorkExtensionManifest[] 
     composer: { prompt: "Use the OpenWork Browser extension to " },
     setup: {
       instructions: "OpenWork Browser is ready by default in desktop workspaces.",
-      primaryCta: "Enable browser automation",
     },
     resources: [
       {
@@ -175,7 +176,6 @@ export const BUILT_IN_OPENWORK_EXTENSION_MANIFESTS: OpenWorkExtensionManifest[] 
     ],
     enablement: [
       { type: "toggle-enabled", ref: "openwork-browser", label: "Enabled" },
-      { type: "plugin-loaded", ref: "opencode-chrome-devtools", label: "Browser plugin loaded" },
     ],
     lifecycle: { reload: ["plugins", "agents"], detection: ["plugin:opencode-chrome-devtools"] },
     defaultEnabled: true,
@@ -236,16 +236,16 @@ export const BUILT_IN_OPENWORK_EXTENSION_MANIFESTS: OpenWorkExtensionManifest[] 
     icon: { src: "/ext-openai.svg" },
     composer: { prompt: "Use the OpenAI Image Gen extension to " },
     setup: {
-      instructions: "Add an OpenAI API key, then OpenWork installs an OpenCode plugin that exposes image_generate.",
+      instructions: "Add an OpenAI API key, then agents can generate image artifacts through OpenWork extension actions.",
       primaryCta: "Enable image generation",
       secondaryCta: "Generate test image",
       requiredEnv: ["OPENAI_API_KEY"],
       testActionRef: "openwork.imageGen.testGenerate",
     },
     resources: [
-      { type: "opencode-plugin", id: "openwork-image-generation", path: ".opencode/plugins/openwork-image-generation.ts", required: true },
       { type: "secret", id: "openai-api-key", envKey: "OPENAI_API_KEY", required: true },
-      { type: "file", id: "openai-image-config", path: ".opencode/openwork-extensions/openai-image-generation.json", required: true },
+      { type: "local-service", id: "openai-image-generation-service", label: "OpenAI image generation", required: true },
+      { type: "tool", id: "openai-image-generate", label: "Image generation", required: true },
     ],
     contributions: [
       { type: "settings-panel", ref: "openwork.imageGen.settings", location: "settings-detail" },
@@ -253,10 +253,9 @@ export const BUILT_IN_OPENWORK_EXTENSION_MANIFESTS: OpenWorkExtensionManifest[] 
       { type: "composer-prompt", prompt: "Use the OpenAI Image Gen extension to ", location: "composer" },
     ],
     enablement: [
-      { type: "plugin-loaded", ref: "openwork-image-generation", label: "Image plugin installed" },
       { type: "env-set", ref: "OPENAI_API_KEY", label: "OpenAI API key" },
     ],
-    lifecycle: { reload: ["plugins"], detection: ["plugin:openwork-image-generation"] },
+    lifecycle: { reload: ["config"], detection: ["env:OPENAI_API_KEY"] },
   },
   {
     schemaVersion: 1,
@@ -315,6 +314,10 @@ export const BUILT_IN_OPENWORK_EXTENSION_MANIFESTS: OpenWorkExtensionManifest[] 
       { type: "tool", id: "google-calendar-read", label: "Calendar", required: true },
       { type: "tool", id: "google-gmail-drafts", label: "Gmail drafts", required: true },
       { type: "tool", id: "google-drive-selected-files", label: "Selected Drive files", required: true },
+      { type: "tool", id: "google-gmail-read", label: "Gmail read (opt-in)", required: false },
+      { type: "tool", id: "google-drive-full", label: "Full Drive access (opt-in)", required: false },
+      { type: "tool", id: "google-calendar-events", label: "Calendar events (opt-in)", required: false },
+      { type: "tool", id: "google-chat", label: "Google Chat (opt-in)", required: false },
     ],
     contributions: [
       { type: "settings-panel", ref: "openwork.googleWorkspace.settings", location: "settings-detail" },
@@ -322,7 +325,6 @@ export const BUILT_IN_OPENWORK_EXTENSION_MANIFESTS: OpenWorkExtensionManifest[] 
       { type: "composer-prompt", prompt: "Use Google Workspace to ", location: "composer" },
     ],
     lifecycle: { reload: ["config"], detection: ["provider:google-workspace"] },
-    defaultHidden: true,
   },
   {
     schemaVersion: 1,

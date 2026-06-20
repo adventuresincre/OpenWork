@@ -32,8 +32,22 @@ import {
   filterProviderList,
 } from "../../../../app/utils/providers";
 import { getReactQueryClient } from "../../../infra/query-client";
-import { ensureProviderListQuery } from "../provider-list-query";
-import type { OpenworkServerStore } from "../openwork-server-store";
+import { ensureProviderListQuery } from "../../../infra/provider-list-query";
+import type { OpenworkServerStoreSnapshot } from "../openwork-server-store";
+
+/**
+ * The slice of the openwork-server store this store actually consumes.
+ * The settings route passes the full store; the session route passes a
+ * lightweight endpoint-backed adapter (previously forced through `as never`).
+ */
+export type ProviderAuthOpenworkServer = {
+  getSnapshot: () => Pick<
+    OpenworkServerStoreSnapshot,
+    "openworkServerStatus" | "openworkServerClient"
+  > & {
+    openworkServerCapabilities: { config?: { read?: boolean; write?: boolean } } | null;
+  };
+};
 import {
   denSessionUpdatedEvent,
   type DenSessionUpdatedDetail,
@@ -97,7 +111,7 @@ type CreateProviderAuthStoreOptions = {
   selectedWorkspaceRoot: () => string;
   runtimeWorkspaceId: () => string | null;
   ensureRuntimeWorkspaceId?: () => Promise<string | null | undefined>;
-  openworkServer: OpenworkServerStore;
+  openworkServer: ProviderAuthOpenworkServer;
   setProviders: (value: ProviderListItem[]) => void;
   setProviderDefaults: (value: Record<string, string>) => void;
   setProviderConnectedIds: (value: string[]) => void;
@@ -870,7 +884,8 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     }
 
     // Detect newly connected providers and fire a global event so
-    // the NewProvidersToast shows — regardless of which route is active.
+    // the NewProvidersListener records a notification — regardless of
+    // which route is active.
     if (!opts?.suppressNewProviderEvent) {
       const newIds = nextConnected.filter((id) => !prevConnected.has(id));
       if (newIds.length > 0) {
@@ -1168,10 +1183,34 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     if (!c) return null;
 
     if (optionsArg?.dispose) {
+      // Prefer the OpenWork server engine reload: it disposes the engine AND
+      // re-registers runtime-DB MCPs, so non-primary workspaces and pending
+      // changes are picked up instead of silently dropping (toggles "turn
+      // off").
+      let reloaded = false;
       try {
-        unwrap(await c.instance.dispose());
+        const openworkSnapshot = options.openworkServer.getSnapshot();
+        const openworkClient = openworkSnapshot.openworkServerClient;
+        if (openworkSnapshot.openworkServerStatus === "connected" && openworkClient) {
+          const workspaceId =
+            options.runtimeWorkspaceId()?.trim() ||
+            (await options.ensureRuntimeWorkspaceId?.())?.trim() ||
+            "";
+          if (workspaceId) {
+            await openworkClient.reloadEngine(workspaceId);
+            reloaded = true;
+          }
+        }
       } catch {
-        // ignore dispose failures and try reading current state anyway
+        // fall back to a direct engine dispose below
+      }
+
+      if (!reloaded) {
+        try {
+          unwrap(await c.instance.dispose());
+        } catch {
+          // ignore dispose failures and try reading current state anyway
+        }
       }
 
       try {
@@ -1397,6 +1436,7 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
         .filter((id) => id !== localProviderId && id !== existingImported?.providerId);
       options.setDisabledProviders(nextDisabledProviders);
       options.markOpencodeConfigReloadRequired();
+      await refreshProviders({ dispose: true });
       refreshSnapshot();
       emitChange();
       return `${t("status.connected")} ${provider.name}`;

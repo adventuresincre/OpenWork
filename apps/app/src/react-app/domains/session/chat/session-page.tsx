@@ -2,14 +2,14 @@
 import type { CSSProperties } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePanelRef } from "react-resizable-panels";
-import { FileText, Globe, Mic2, Settings2, Zap } from "lucide-react";
+import { Columns2, FileText, Globe, Mic2, Settings2, X, Zap } from "lucide-react";
 
 import { t } from "../../../../i18n";
 import { OPENWORK_EXTENSION_CATALOG } from "../../../../app/constants";
 import { type OpenworkServerClient, type OpenworkServerStatus } from "../../../../app/lib/openwork-server";
 import { getDisplaySessionTitle } from "../../../../app/lib/session-title";
 import type { BootPhase } from "../../../../app/lib/startup-boot";
-import type { WorkspaceInfo } from "../../../../app/lib/desktop";
+import { openDesktopPath, revealDesktopItemInDir, type WorkspaceInfo } from "../../../../app/lib/desktop";
 import type {
   PendingPermission,
   PendingQuestion,
@@ -20,10 +20,20 @@ import type {
 } from "../../../../app/types";
 import type { ShareWorkspaceModalProps } from "../../workspace/types";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { ConfirmModal } from "../../../design-system/modals/confirm-modal";
 import ProviderAuthModal, { type ProviderAuthModalProps } from "../../connections/provider-auth/provider-auth-modal";
 import { RenameSessionModal } from "../modals/rename-session-modal";
 import { AppSidebar } from "../sidebar/app-sidebar";
+import { useSessionManagementStore } from "../sidebar/session-management-store";
 import { SessionSurface, type SessionSurfaceProps } from "../surface/session-surface";
 import {
   SidebarInset,
@@ -38,14 +48,17 @@ import {
 import { ShareWorkspaceModal } from "../../workspace/share-workspace-modal";
 import { StatusBar, type StatusBarProps } from "./status-bar";
 import { OwDotTicker } from "../../../shell/dot-ticker";
+import { NotificationBell } from "../../../shell/notification-center";
 import { useReactRenderWatchdog } from "../../../shell/react-render-watchdog";
 import { useShellConfig } from "../../../shell/shell-config";
 import { type SidePanelItem, useUiStateStore } from "../../../shell/ui-state-store";
 
 import { isElectronRuntime } from "../../../../app/utils";
-import { isCollectibleArtifactTarget, isLocalhostBrowserTarget, type OpenTarget } from "../artifacts/open-target";
+import { isCollectibleArtifactTarget, isLocalhostBrowserTarget, isOpenableFileTarget, type OpenTarget } from "../artifacts/open-target";
+import type { OpenTargetOptions } from "@/lib/target-provider";
 import { VoicePanel } from "../voice/voice-panel";
 import { SidePanel } from "../panel/side-panel";
+import { TerminalDock } from "../terminal/terminal-dock";
 import { useActivePanelTab, usePanelTabStore, useSessionPanelState } from "../panel/panel-tab-store";
 import { useWorkspaceShellLayout } from "../../../shell/workspace-shell-layout";
 import { useControlAction, type OpenworkControlAction } from "../../../shell/control/control-provider";
@@ -59,6 +72,11 @@ const STARTUP_SKELETON_ROWS = [
 ];
 const GLOBAL_VOICE_SIDE_PANEL_KEY = "__openwork_voice__";
 const EMPTY_TRANSCRIPT_TARGETS: OpenTarget[] = [];
+
+type OpenSessionTab = {
+  workspaceId: string;
+  sessionId: string;
+};
 
 type StatusBarOverrides = Pick<
   StatusBarProps,
@@ -129,12 +147,14 @@ export type SessionPageProps = {
   clientConnected: boolean;
   openworkServerStatus: OpenworkServerStatus;
   openworkServerClient: OpenworkServerClient | null;
+  environmentClient?: OpenworkServerClient | null;
   openworkServerToken?: string | null;
   developerMode: boolean;
   headerStatus: string;
   busyHint: string | null;
   startupPhase: BootPhase;
   providerConnectedIds: string[];
+  hasUsableModel?: boolean;
   providers?: ProviderListItem[];
   mcpConnectedCount: number;
   onSendFeedback: () => void;
@@ -155,11 +175,15 @@ export type SessionPageProps = {
   respondQuestion?: (requestID: string, answers: string[][]) => void;
   statusBar?: Partial<StatusBarOverrides>;
   notFoundMessage?: string | null;
+  onOpenProviderAuth?: () => void;
   onRenameSession?: (sessionId: string, title: string) => Promise<void> | void;
   onDeleteSession?: (sessionId: string) => Promise<void> | void;
+  onArchiveSession?: (sessionId: string, archived: boolean) => Promise<void> | void;
   onAccessibleTargetsChange?: (targets: OpenTarget[]) => void;
   /** Settings content rendered inside the right pane when the settings rail icon is active. */
   settingsSlot?: React.ReactNode;
+  terminalOpen?: boolean;
+  onTerminalOpenChange?: (open: boolean) => void;
 };
 
 function getSidebarInitialLoading(props: SessionPageSidebarProps) {
@@ -186,8 +210,32 @@ function sessionTitleForId(groups: WorkspaceSessionGroup[], id: string | null | 
   return match ? getDisplaySessionTitle(match.title) : "";
 }
 
+function sessionExistsInWorkspace(groups: WorkspaceSessionGroup[], workspaceId: string, sessionId: string | null | undefined) {
+  if (!sessionId) return false;
+  return groups.some((group) => (
+    group.workspace.id === workspaceId && group.sessions.some((session) => session.id === sessionId)
+  ));
+}
+
 function isTrackableAccessibleTarget(target: OpenTarget) {
-  return isCollectibleArtifactTarget(target) || isLocalhostBrowserTarget(target);
+  return isOpenableFileTarget(target) || isLocalhostBrowserTarget(target);
+}
+
+function absoluteWorkspacePath(root: string | null | undefined, value: string) {
+  const target = value.trim();
+  if (!target) return "";
+  if (/^file:\/\//i.test(target)) {
+    try {
+      const pathname = new URL(target).pathname;
+      return /^\/[a-zA-Z]:/.test(pathname) ? pathname.slice(1) : pathname;
+    } catch {
+      return target.replace(/^file:\/\//i, "");
+    }
+  }
+  if (target.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(target)) return target;
+  const cleanRoot = root?.trim().replace(/[/\\]+$/, "") ?? "";
+  const cleanTarget = target.replace(/^[.][\\/]/, "");
+  return cleanRoot ? `${cleanRoot}/${cleanTarget}` : cleanTarget;
 }
 
 function hiddenAccessibleTargetsStorageKey(workspaceId: string | null | undefined, sessionId: string | null | undefined) {
@@ -217,6 +265,16 @@ function writeHiddenAccessibleTargetIds(workspaceId: string | null | undefined, 
   } catch {
     // ignore storage failures
   }
+}
+
+function controlObjectArg(args: unknown) {
+  return args && typeof args === "object" && !Array.isArray(args) ? args : null;
+}
+
+function controlStringArg(args: unknown, key: string) {
+  const object = controlObjectArg(args);
+  const value = object ? Reflect.get(object, key) : null;
+  return typeof value === "string" ? value.trim() : "";
 }
 
 export function SessionPage(props: SessionPageProps) {
@@ -276,6 +334,11 @@ export function SessionPage(props: SessionPageProps) {
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [sessionActionId, setSessionActionId] = useState<string | null>(null);
+  const [sessionTabs, setSessionTabs] = useState<OpenSessionTab[]>([]);
+  const [splitSessionId, setSplitSessionId] = useState<string | null>(null);
+  const [createGroupOpen, setCreateGroupOpen] = useState(false);
+  const [createGroupLabel, setCreateGroupLabel] = useState("");
+  const [createGroupWorkspaceId, setCreateGroupWorkspaceId] = useState<string | null>(null);
   const browserPanelRef = usePanelRef();
   const preserveSidePanelOnPanelOpenRef = useRef(false);
 
@@ -341,7 +404,22 @@ export function SessionPage(props: SessionPageProps) {
     if (/^wss?:\/\//i.test(target.value)) return target.value.replace(/^ws:/i, "http:").replace(/^wss:/i, "https:");
     return target.value;
   }, []);
-  const openTarget = useCallback((target: OpenTarget, options?: { auto?: boolean }) => {
+  const downloadOpenTarget = useCallback(async (target: OpenTarget) => {
+    if (target.kind !== "file" || !props.openworkServerClient || !props.runtimeWorkspaceId) {
+      return;
+    }
+
+    const result = await props.openworkServerClient.downloadWorkspaceFile(props.runtimeWorkspaceId, target.value);
+    const url = URL.createObjectURL(new Blob([result.data], { type: result.contentType ?? "application/octet-stream" }));
+    const anchor = document.createElement("a");
+
+    anchor.href = url;
+    anchor.download = target.name;
+    anchor.click();
+
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, [props.openworkServerClient, props.runtimeWorkspaceId]);
+  const openTarget = useCallback((target: OpenTarget, options?: OpenTargetOptions, sourceSessionId?: string) => {
     if (target.kind === "url" || target.preview === "browser") {
       const url = browserUrlForTarget(target);
       if (isElectronRuntime()) {
@@ -352,9 +430,39 @@ export function SessionPage(props: SessionPageProps) {
       }
       return;
     }
-    if (!props.selectedSessionId || !isCollectibleArtifactTarget(target)) return;
+    if (options?.external && target.kind === "file" && props.selectedWorkspaceDisplay.workspaceType !== "remote") {
+      const path = absoluteWorkspacePath(props.selectedWorkspaceRoot, target.value);
+      if (path && isElectronRuntime()) {
+        void (async () => {
+          try {
+            if (options.reveal) {
+              await revealDesktopItemInDir(path);
+            } else {
+              await openDesktopPath(path);
+            }
+          } catch {
+            await revealDesktopItemInDir(path).catch(() => undefined);
+          }
+        })();
+      }
+      return;
+    }
+
+    if (!isCollectibleArtifactTarget(target)) {
+      if (isOpenableFileTarget(target)) {
+        if (props.selectedWorkspaceDisplay.workspaceType === "remote") {
+          void downloadOpenTarget(target).catch(() => undefined);
+        } else if (isElectronRuntime()) {
+          void openDesktopPath(absoluteWorkspacePath(props.selectedWorkspaceRoot, target.value)).catch(() => undefined);
+        }
+      }
+      return;
+    }
+
+    const sessionId = sourceSessionId ?? props.selectedSessionId;
+    if (!sessionId) return;
     if (options?.auto && activePanelTab?.id === target.id) return;
-    openTab(props.selectedSessionId, {
+    openTab(sessionId, {
       id: target.id,
       type: "artifact",
       label: target.name,
@@ -362,13 +470,65 @@ export function SessionPage(props: SessionPageProps) {
     });
     preserveSidePanelOnPanelOpenRef.current = true;
     setCurrentSidePanel("panel");
-  }, [activePanelTab?.id, browserUrlForTarget, openTab, props.selectedSessionId, setCurrentSidePanel]);
+  }, [activePanelTab?.id, browserUrlForTarget, downloadOpenTarget, openTab, props.selectedSessionId, props.selectedWorkspaceDisplay.workspaceType, props.selectedWorkspaceRoot, setCurrentSidePanel]);
   const closeRightPane = useCallback(() => {
     setCurrentSidePanel(null);
   }, [setCurrentSidePanel]);
   const openBrowserRailPane = useCallback(() => {
+    // Opening the browser pane should land on a usable page, not an empty
+    // panel that forces the user to click "+". If no browser tab exists yet,
+    // create one (defaults to the new-tab URL in the main process).
+    const opening = !panelRailActive;
+    if (opening && isElectronRuntime()) {
+      const hasBrowserTab = sessionPanelState.tabs.some((tab) => tab.type === "browser");
+      if (!hasBrowserTab) {
+        void window.__OPENWORK_ELECTRON__?.browser?.createTab?.();
+      }
+    }
     toggleCurrentSidePanel("panel");
-  }, [toggleCurrentSidePanel]);
+  }, [panelRailActive, sessionPanelState.tabs, toggleCurrentSidePanel]);
+  const openBrowserUrlControlAction = useMemo<OpenworkControlAction>(() => ({
+    id: "browser.open_url",
+    label: "Open URL in built-in browser",
+    description: "Create or select an OpenWork built-in browser tab, navigate it to a URL, and return the CDP handle for browser automation.",
+    sideEffect: "navigation",
+    requiresArgs: true,
+    args: [
+      { name: "url", type: "string", required: true, description: "The website URL to open." },
+      { name: "provider", type: "string", description: "Browser provider. Use builtin or auto. External is reserved for future support." },
+    ],
+    previewArgs: { url: "https://example.com", provider: "builtin" },
+    disabled: !isElectronRuntime(),
+    execute: async (args) => {
+      const url = controlStringArg(args, "url");
+      if (!url) return { ok: false, error: "Missing URL." };
+      const provider = controlStringArg(args, "provider") || "builtin";
+      if (provider !== "auto" && provider !== "builtin") {
+        return { ok: false, error: `Browser provider is not available yet: ${provider}` };
+      }
+      setCurrentSidePanel("panel");
+      return window.__OPENWORK_ELECTRON__?.browser?.openUrl?.(url, provider);
+    },
+  }), [setCurrentSidePanel]);
+  useControlAction(openBrowserUrlControlAction);
+  const setBrowserProxyControlAction = useMemo<OpenworkControlAction>(() => ({
+    id: "browser.set_proxy",
+    label: "Set built-in browser proxy",
+    description: "Route all built-in browser traffic through an HTTP/SOCKS proxy (e.g. to browse from another location). Applies to every built-in browser tab until cleared. Pass an empty proxy to restore system network settings.",
+    sideEffect: "mutation",
+    args: [
+      { name: "proxy", type: "string", description: "Proxy URL like http://user:pass@host:8080 or socks5://host:1080, env:NAME to use the OPENWORK_BROWSER_PROXY_NAME environment variable, or empty to clear." },
+    ],
+    previewArgs: { proxy: "env:DE" },
+    disabled: !isElectronRuntime(),
+    execute: async (args) => {
+      const proxy = controlStringArg(args, "proxy") || "";
+      const setProxy = window.__OPENWORK_ELECTRON__?.browser?.setProxy;
+      if (!setProxy) return { ok: false, error: "Built-in browser is not available." };
+      return setProxy(proxy);
+    },
+  }), []);
+  useControlAction(setBrowserProxyControlAction);
   const openArtifactRailPane = useCallback(() => {
     if (!hasArtifactTargets || !props.selectedSessionId) return;
     const activeTab = sessionPanelState.tabs.find((tab) => tab.id === sessionPanelState.activeTabId);
@@ -486,6 +646,28 @@ export function SessionPage(props: SessionPageProps) {
     () => sessionTitleForId(props.sidebar.workspaceSessionGroups, props.selectedSessionId),
     [props.selectedSessionId, props.sidebar.workspaceSessionGroups],
   );
+  useEffect(() => {
+    setSessionTabs((current) => {
+      const currentWorkspaceTabs = current.filter((tab) => tab.workspaceId === props.selectedWorkspaceId);
+      const next = props.selectedSessionId && !currentWorkspaceTabs.some((tab) => tab.sessionId === props.selectedSessionId)
+        ? [...currentWorkspaceTabs, { workspaceId: props.selectedWorkspaceId, sessionId: props.selectedSessionId }]
+        : currentWorkspaceTabs;
+      return next.filter((tab) => (
+        tab.sessionId === props.selectedSessionId ||
+        sessionExistsInWorkspace(props.sidebar.workspaceSessionGroups, tab.workspaceId, tab.sessionId)
+      ));
+    });
+  }, [props.selectedSessionId, props.selectedWorkspaceId, props.sidebar.workspaceSessionGroups]);
+  useEffect(() => {
+    if (!splitSessionId) return;
+    if (splitSessionId === props.selectedSessionId) {
+      setSplitSessionId(null);
+      return;
+    }
+    if (!sessionExistsInWorkspace(props.sidebar.workspaceSessionGroups, props.selectedWorkspaceId, splitSessionId)) {
+      setSplitSessionId(null);
+    }
+  }, [props.selectedSessionId, props.selectedWorkspaceId, props.sidebar.workspaceSessionGroups, splitSessionId]);
   const sessionActionTitle = useMemo(
     () => sessionTitleForId(props.sidebar.workspaceSessionGroups, sessionActionId),
     [props.sidebar.workspaceSessionGroups, sessionActionId],
@@ -494,7 +676,7 @@ export function SessionPage(props: SessionPageProps) {
     props.selectedWorkspaceDisplay.displayName?.trim() ||
     props.selectedWorkspaceDisplay.name?.trim() ||
     t("session.workspace_fallback");
-  const providerCount = props.providerConnectedIds.length;
+  const providerCount = props.hasUsableModel ? 1 : props.providerConnectedIds.length;
   const messageCountVisible = props.selectedSessionId ? 1 : 0;
   const showWorkspaceSetupEmptyState = props.workspaces.length === 0 && !props.selectedSessionId;
   const showStartupSkeleton =
@@ -546,6 +728,29 @@ export function SessionPage(props: SessionPageProps) {
       reactSessionToken &&
       props.surface,
   );
+  const canRenderSplitSurface = Boolean(canRenderReactSurface && splitSessionId && splitSessionId !== props.selectedSessionId);
+
+  const openSessionTab = useCallback((workspaceId: string, sessionId: string) => {
+    setSessionTabs((current) => {
+      const next = current.filter((tab) => tab.workspaceId === workspaceId);
+      if (next.some((tab) => tab.sessionId === sessionId)) return next;
+      return [...next, { workspaceId, sessionId }];
+    });
+    props.sidebar.onOpenSession(workspaceId, sessionId);
+  }, [props.sidebar]);
+
+  const closeSessionTab = useCallback((sessionId: string) => {
+    setSessionTabs((current) => current.filter((tab) => tab.sessionId !== sessionId));
+    setSplitSessionId((current) => current === sessionId ? null : current);
+    if (sessionId !== props.selectedSessionId) return;
+
+    const nextTab = sessionTabs.find((tab) => tab.sessionId !== sessionId && tab.workspaceId === props.selectedWorkspaceId);
+    if (nextTab) {
+      props.sidebar.onOpenSession(nextTab.workspaceId, nextTab.sessionId);
+      return;
+    }
+    props.sidebar.onSelectWorkspace(props.selectedWorkspaceId);
+  }, [props.selectedSessionId, props.selectedWorkspaceId, props.sidebar, sessionTabs]);
 
   useEffect(() => {
     if (!showSessionLoadingState) {
@@ -617,13 +822,13 @@ export function SessionPage(props: SessionPageProps) {
           developerMode={props.sidebar.developerMode}
           selectedSessionId={props.sidebar.selectedSessionId}
           showInitialLoading={sidebarInitialLoading}
-          showSessionActions={Boolean(props.onRenameSession || props.onDeleteSession)}
+          showSessionActions={Boolean(props.onRenameSession || props.onDeleteSession || props.onArchiveSession)}
           sessionStatusById={props.sidebar.sessionStatusById}
           connectingWorkspaceId={props.sidebar.connectingWorkspaceId}
           workspaceConnectionStateById={props.sidebar.workspaceConnectionStateById}
           newTaskDisabled={props.sidebar.newTaskDisabled}
           onSelectWorkspace={props.sidebar.onSelectWorkspace}
-          onOpenSession={props.sidebar.onOpenSession}
+          onOpenSession={openSessionTab}
           onPrefetchSession={props.sidebar.onPrefetchSession}
           onCreateTaskInWorkspace={props.sidebar.onCreateTaskInWorkspace}
           onOpenRenameSession={props.onRenameSession ? openRenameModal : undefined}
@@ -631,6 +836,14 @@ export function SessionPage(props: SessionPageProps) {
             setSessionActionId(sessionId);
             setDeleteOpen(true);
           } : undefined}
+          onArchiveSession={props.onArchiveSession ? (sessionId, archived) => {
+            void props.onArchiveSession?.(sessionId, archived);
+          } : undefined}
+          onOpenCreateGroupModal={(workspaceId) => {
+            setCreateGroupWorkspaceId(workspaceId);
+            setCreateGroupLabel("");
+            setCreateGroupOpen(true);
+          }}
           onOpenRenameWorkspace={props.sidebar.onOpenRenameWorkspace}
           onShareWorkspace={props.sidebar.onShareWorkspace}
           onRevealWorkspace={props.sidebar.onRevealWorkspace}
@@ -676,6 +889,7 @@ export function SessionPage(props: SessionPageProps) {
 
             <div className="flex items-center gap-1.5 text-gray-10 mac:titlebar-no-drag">
               {/* Revert/redo moved to per-message actions */}
+              <NotificationBell />
               {props.developerMode ? (
                 <Button
                   variant="ghost"
@@ -694,8 +908,9 @@ export function SessionPage(props: SessionPageProps) {
             </div>
           </header>
 
-          <div className="flex min-h-0 flex-1 overflow-hidden">
-            <div className="relative min-w-0 flex-1 overflow-hidden bg-dls-surface mac:bg-dls-surface/85 mac:backdrop-blur-2xl mac:backdrop-saturate-150">
+          <ResizablePanelGroup orientation="vertical" className="min-h-0 flex-1 overflow-hidden">
+            <ResizablePanel minSize="180px" className="min-h-0">
+            <div className="relative h-full min-w-0 overflow-hidden bg-dls-surface mac:bg-dls-surface/85 mac:backdrop-blur-2xl mac:backdrop-saturate-150">
               {showStartupSkeleton ? (
                 <div className="px-6 py-14" role="status" aria-live="polite">
                   <div className="mx-auto max-w-2xl space-y-6">
@@ -740,29 +955,100 @@ export function SessionPage(props: SessionPageProps) {
               ) : null}
 
               {!showDelayedSessionLoadingState && canRenderReactSurface ? (
-                <SessionSurface
-                  // Spread `surface` first so the explicit per-workspace
-                  // routing props below CAN'T be silently overridden by
-                  // anything that leaks into `surface`. SessionSurface's
-                  // server target (client/workspaceId/sessionId/opencodeBaseUrl/openworkToken)
-                  // must come from the resolved workspace endpoint passed by
-                  // SessionRoute, not from anything in `surface`.
-                  {...props.surface!}
-                  client={props.openworkServerClient!}
-                  workspaceId={props.runtimeWorkspaceId!}
-                  sessionId={props.selectedSessionId!}
-                  opencodeBaseUrl={reactSessionBaseUrl}
-                  openworkToken={reactSessionToken}
-                  todos={props.todos}
-                  activePermission={props.activePermission}
-                  permissionReplyBusy={props.permissionReplyBusy}
-                  respondPermission={props.respondPermission}
-                  activeQuestion={props.activeQuestion}
-                  questionReplyBusy={props.questionReplyBusy}
-                  respondQuestion={props.respondQuestion}
-                  safeStringify={props.safeStringify}
-                  onOpenTarget={openTarget}
-                />
+                <div className="flex h-full min-h-0 flex-col">
+                  {sessionTabs.length > 0 ? (
+                    <div className="flex h-10 shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-background/80 px-2 mac:backdrop-blur-xl">
+                      {sessionTabs.map((tab) => {
+                        const title = sessionTitleForId(props.sidebar.workspaceSessionGroups, tab.sessionId) || t("session.default_title");
+                        const active = tab.sessionId === props.selectedSessionId;
+                        const split = tab.sessionId === splitSessionId;
+                        return (
+                          <div
+                            key={tab.sessionId}
+                            className={cn(
+                              "group flex max-w-56 shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-xs transition-colors",
+                              active
+                                ? "border-border bg-dls-surface text-dls-text shadow-sm"
+                                : "border-transparent text-dls-secondary hover:bg-dls-hover hover:text-dls-text",
+                              split && "border-primary/30 bg-primary/10 text-primary",
+                            )}
+                          >
+                            <button
+                              type="button"
+                              className="min-w-0 flex-1 truncate text-left"
+                              onClick={() => props.sidebar.onOpenSession(tab.workspaceId, tab.sessionId)}
+                              title={title}
+                            >
+                              {title}
+                            </button>
+                            <button
+                              type="button"
+                              className="rounded p-0.5 text-dls-secondary hover:bg-dls-hover hover:text-dls-text disabled:pointer-events-none disabled:opacity-40"
+                              onClick={() => setSplitSessionId(split ? null : tab.sessionId)}
+                              disabled={active}
+                              title={split ? "Close split" : "Open in split view"}
+                              aria-label={split ? "Close split" : "Open in split view"}
+                            >
+                              <Columns2 size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="rounded p-0.5 text-dls-secondary opacity-80 hover:bg-dls-hover hover:text-dls-text group-hover:opacity-100"
+                              onClick={() => closeSessionTab(tab.sessionId)}
+                              title="Close tab"
+                              aria-label="Close tab"
+                            >
+                              <X size={13} />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                  <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+                    <div className={cn("min-h-0 min-w-0 flex-1", canRenderSplitSurface && "lg:border-r lg:border-border")}>
+                      <SessionSurface
+                        // Spread `surface` first so the explicit per-workspace
+                        // routing props below CAN'T be silently overridden by
+                        // anything that leaks into `surface`. SessionSurface's
+                        // server target (client/workspaceId/sessionId/opencodeBaseUrl/openworkToken)
+                        // must come from the resolved workspace endpoint passed by
+                        // SessionRoute, not from anything in `surface`.
+                        {...props.surface!}
+                        client={props.openworkServerClient!}
+                        environmentClient={props.environmentClient}
+                        workspaceId={props.runtimeWorkspaceId!}
+                        sessionId={props.selectedSessionId!}
+                        opencodeBaseUrl={reactSessionBaseUrl}
+                        openworkToken={reactSessionToken}
+                        todos={props.todos}
+                        activePermission={props.activePermission}
+                        permissionReplyBusy={props.permissionReplyBusy}
+                        respondPermission={props.respondPermission}
+                        activeQuestion={props.activeQuestion}
+                        questionReplyBusy={props.questionReplyBusy}
+                        respondQuestion={props.respondQuestion}
+                        safeStringify={props.safeStringify}
+                        onOpenTarget={openTarget}
+                      />
+                    </div>
+                    {canRenderSplitSurface ? (
+                      <div className="min-h-0 min-w-0 flex-1 border-t border-border lg:border-t-0">
+                        <SessionSurface
+                          {...props.surface!}
+                          client={props.openworkServerClient!}
+                          environmentClient={props.environmentClient}
+                          workspaceId={props.runtimeWorkspaceId!}
+                          sessionId={splitSessionId!}
+                          opencodeBaseUrl={reactSessionBaseUrl}
+                          openworkToken={reactSessionToken}
+                          todos={[]}
+                          onOpenTarget={openTarget}
+                        />
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
               ) : null}
 
               {!showDelayedSessionLoadingState && !canRenderReactSurface && !showStartupSkeleton ? (
@@ -839,11 +1125,32 @@ export function SessionPage(props: SessionPageProps) {
                       <div className="w-full max-w-md space-y-6">
                         <div className="space-y-1 text-center">
                           <h2 className="text-lg font-semibold text-dls-text">
-                            {t("session.select_or_create_session")}
+                            {providerCount === 0
+                              ? t("session.connect_model_to_start")
+                              : t("session.select_or_create_session")}
                           </h2>
-                          <p className="text-xs text-dls-secondary">Try one of these to get started:</p>
+                          <p className="text-xs text-dls-secondary">
+                            {providerCount === 0
+                              ? "Add an AI model provider so your tasks can run."
+                              : "Try one of these to get started:"}
+                          </p>
                         </div>
                         <div className="space-y-2">
+                          {providerCount === 0 ? (
+                            <button
+                              type="button"
+                              className="flex w-full items-start gap-3 rounded-xl border border-blue-7/50 bg-blue-2/40 p-3.5 text-left transition-colors hover:bg-blue-3/50"
+                              onClick={() => props.onOpenProviderAuth?.()}
+                            >
+                              <Zap className="mt-0.5 size-5 shrink-0 text-blue-10" />
+                              <div>
+                                <div className="text-[13px] font-medium text-dls-text">Connect a model provider</div>
+                                <div className="mt-0.5 text-[11px] text-dls-secondary">
+                                  Add an API key for Anthropic, OpenAI, Google, or other providers
+                                </div>
+                              </div>
+                            </button>
+                          ) : null}
                           <button
                             type="button"
                             className="flex w-full items-start gap-3 rounded-xl border border-dls-border bg-dls-surface p-3.5 text-left transition-colors hover:bg-dls-hover"
@@ -872,7 +1179,7 @@ export function SessionPage(props: SessionPageProps) {
                           >
                             <img src="/openwork-mark.svg" alt="" width={20} height={20} className="mt-0.5 shrink-0" />
                             <div>
-                              <div className="text-[13px] font-medium text-dls-text">Automate a browser task</div>
+                              <div className="text-[13px] font-medium text-dls-text">Browse the web</div>
                               <div className="mt-0.5 text-[11px] text-dls-secondary">Search Craigslist for couches and list the results</div>
                             </div>
                           </button>
@@ -896,7 +1203,20 @@ export function SessionPage(props: SessionPageProps) {
                 </div>
               ) : null}
             </div>
-          </div>
+            </ResizablePanel>
+            {props.terminalOpen ? (
+              <>
+                <ResizableHandle withHandle />
+                <ResizablePanel defaultSize="280px" minSize="160px" maxSize="55%" className="min-h-0">
+                  <TerminalDock
+                    workspaceRoot={props.selectedWorkspaceRoot}
+                    isRemoteWorkspace={props.selectedWorkspaceDisplay.workspaceType === "remote"}
+                    onClose={() => props.onTerminalOpenChange?.(false)}
+                  />
+                </ResizablePanel>
+              </>
+            ) : null}
+          </ResizablePanelGroup>
 
           {shellConfig.statusBar ? (
             <StatusBar
@@ -1055,6 +1375,39 @@ export function SessionPage(props: SessionPageProps) {
           }}
         />
       ) : null}
+
+      <Dialog open={createGroupOpen} onOpenChange={(open) => { if (!open) setCreateGroupOpen(false); }}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{t("session_management.new_group")}</DialogTitle>
+          </DialogHeader>
+          <Input
+            type="text"
+            value={createGroupLabel}
+            onChange={(e) => setCreateGroupLabel(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && createGroupLabel.trim()) {
+                if (createGroupWorkspaceId) useSessionManagementStore.getState().createGroup(createGroupWorkspaceId, createGroupLabel.trim());
+                setCreateGroupOpen(false);
+              }
+            }}
+            placeholder={t("session_management.new_group_prompt")}
+          />
+          <DialogFooter>
+            <DialogClose render={<Button variant="outline" type="button" />}>{t("common.cancel")}</DialogClose>
+            <Button
+              type="button"
+              disabled={!createGroupLabel.trim()}
+              onClick={() => {
+                if (createGroupWorkspaceId) useSessionManagementStore.getState().createGroup(createGroupWorkspaceId, createGroupLabel.trim());
+                setCreateGroupOpen(false);
+              }}
+            >
+              {t("common.save")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {props.shareWorkspaceModal ? <ShareWorkspaceModal {...props.shareWorkspaceModal} /> : null}
 

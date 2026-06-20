@@ -58,11 +58,32 @@ export type OrgLimitError = {
   limit: number;
 };
 
+export type OrgPaymentRequiredError = {
+  error: "payment_required";
+  reason: "seat_subscription_required";
+  subscriptionType: "seat";
+  message: string;
+  currentCount: number;
+  freeSeatCount: number;
+};
+
 export type AuthUser = {
   id: string;
   email: string;
   name: string | null;
+  authProviders: string[];
 };
+
+export class ReauthRequiredError extends Error {
+  readonly error = "reauth";
+  readonly reason: string | null;
+
+  constructor(message: string, reason: string | null) {
+    super(message);
+    this.name = "ReauthRequiredError";
+    this.reason = reason;
+  }
+}
 
 export type WorkerLaunch = {
   workerId: string;
@@ -394,6 +415,50 @@ export function getOrgLimitError(payload: unknown): OrgLimitError | null {
   };
 }
 
+export function getOrgPaymentRequiredError(payload: unknown): OrgPaymentRequiredError | null {
+  if (!isRecord(payload) || payload.error !== "payment_required") {
+    return null;
+  }
+
+  if (
+    payload.reason !== "seat_subscription_required" ||
+    payload.subscriptionType !== "seat" ||
+    typeof payload.message !== "string" ||
+    typeof payload.currentCount !== "number" ||
+    typeof payload.freeSeatCount !== "number"
+  ) {
+    return null;
+  }
+
+  return {
+    error: "payment_required",
+    reason: "seat_subscription_required",
+    subscriptionType: "seat",
+    message: payload.message,
+    currentCount: payload.currentCount,
+    freeSeatCount: payload.freeSeatCount,
+  };
+}
+
+export function getReauthRequiredError(payload: unknown, response: Response): ReauthRequiredError | null {
+  if (response.status !== 403 || !isRecord(payload) || payload.error !== "reauth") {
+    return null;
+  }
+
+  return new ReauthRequiredError(
+    getErrorMessage(payload, "Sign in again before continuing."),
+    typeof payload.reason === "string" ? payload.reason : null,
+  );
+}
+
+export function getRequestError(payload: unknown, response: Response, fallback: string) {
+  return getReauthRequiredError(payload, response) ?? new Error(getErrorMessage(payload, fallback));
+}
+
+export function isReauthRequiredError(error: unknown): error is ReauthRequiredError {
+  return error instanceof ReauthRequiredError;
+}
+
 export function getUser(payload: unknown): AuthUser | null {
   if (!isRecord(payload) || !isRecord(payload.user)) {
     return null;
@@ -407,7 +472,10 @@ export function getUser(payload: unknown): AuthUser | null {
   return {
     id: user.id,
     email: user.email,
-    name: typeof user.name === "string" ? user.name : null
+    name: typeof user.name === "string" ? user.name : null,
+    authProviders: Array.isArray(user.authProviders)
+      ? user.authProviders.filter((provider): provider is string => typeof provider === "string")
+      : []
   };
 }
 

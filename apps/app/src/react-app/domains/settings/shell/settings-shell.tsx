@@ -18,6 +18,7 @@ import {
   SidebarTrigger,
 } from "@/components/ui/sidebar";
 import { t } from "../../../../i18n";
+import { NotificationBell } from "../../../shell/notification-center";
 import type { SettingsTab } from "../../../../app/types";
 import {
   CLOUD_SETTINGS_TABS,
@@ -43,8 +44,6 @@ export type SettingsShellProps = SettingsPageFrameProps & {
   onClose: () => void;
   headerLeadingSlot?: React.ReactNode;
   children: React.ReactNode;
-  error?: string | null;
-  errorSlot?: React.ReactNode;
   modalSlot?: React.ReactNode;
   footer?: React.ReactNode;
   compact?: boolean;
@@ -70,30 +69,24 @@ export function SettingsShell(props: SettingsShellProps) {
               onSelectWorkspace={props.onSelectWorkspace}
             />
           </div>
-          <Button
-            variant="ghost"
-            type="button"
-            className="flex size-8 shrink-0 items-center justify-center rounded-md text-gray-10 transition-colors hover:bg-gray-2/70 hover:text-dls-text mac:titlebar-no-drag"
-            onClick={props.onClose}
-            title={t("dashboard.close_settings")}
-            aria-label={t("dashboard.close_settings")}
-          >
-            <X size={17} />
-          </Button>
+          <div className="flex shrink-0 items-center gap-1 mac:titlebar-no-drag">
+            <NotificationBell />
+            <Button
+              variant="ghost"
+              type="button"
+              className="flex size-8 shrink-0 items-center justify-center rounded-md text-gray-10 transition-colors hover:bg-gray-2/70 hover:text-dls-text"
+              onClick={props.onClose}
+              title={t("dashboard.close_settings")}
+              aria-label={t("dashboard.close_settings")}
+            >
+              <X size={17} />
+            </Button>
+          </div>
         </header>
 
         <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <div className="flex min-h-0 flex-1 flex-col">
             <SettingsPage {...props}>{props.children}</SettingsPage>
-
-            {props.error ? (
-              <div className="mx-auto w-full max-w-3xl px-4 pb-6">
-                <div className="flex flex-col gap-y-3 rounded-2xl border border-red-7/20 bg-red-1/40 px-5 py-4 text-sm text-red-12">
-                  <div>{props.error}</div>
-                  {props.errorSlot}
-                </div>
-              </div>
-            ) : null}
 
             {props.modalSlot}
           </div>
@@ -139,11 +132,12 @@ export function SettingsShell(props: SettingsShellProps) {
                   </span>
                 ) : null}
               </div>
-              <div className="flex items-center text-gray-10 mac:titlebar-no-drag md:hidden">
+              <div className="flex items-center gap-1.5 text-gray-10 mac:titlebar-no-drag">
+                <NotificationBell />
                 <Button
                   variant="ghost"
                   type="button"
-                  className="flex size-9 items-center justify-center rounded-md text-gray-10 transition-colors hover:bg-gray-2/70 hover:text-dls-text"
+                  className="flex size-9 items-center justify-center rounded-md text-gray-10 transition-colors hover:bg-gray-2/70 hover:text-dls-text md:hidden"
                   onClick={props.onClose}
                   title={t("dashboard.close_settings")}
                   aria-label={t("dashboard.close_settings")}
@@ -155,15 +149,6 @@ export function SettingsShell(props: SettingsShellProps) {
 
             <div className="flex min-h-0 flex-1 flex-col">
               <SettingsPage {...props}>{props.children}</SettingsPage>
-
-              {props.error ? (
-                <div className="mx-auto max-w-5xl px-6 pb-24 md:px-10 md:pb-10">
-                  <div className="flex flex-col gap-y-3 rounded-2xl border border-red-7/20 bg-red-1/40 px-5 py-4 text-sm text-red-12">
-                    <div>{props.error}</div>
-                    {props.errorSlot}
-                  </div>
-                </div>
-              ) : null}
 
               {props.modalSlot}
             </div>

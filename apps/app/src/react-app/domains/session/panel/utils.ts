@@ -8,17 +8,16 @@ export function getElectronBrowser() {
   return window.__OPENWORK_ELECTRON__?.browser ?? null;
 }
 
+// Bounds and points are sent in renderer CSS pixels. The Electron main process
+// converts them to window device-independent pixels using the authoritative
+// webContents zoom factor at apply time, so the renderer never needs to track
+// (and can never disagree with) the real zoom state.
 export function getNativeMenuPoint(
   el: HTMLElement | null,
   point?: { clientX: number; clientY: number },
 ) {
-  const zoom = window.__OPENWORK_ZOOM_FACTOR__ ?? 1;
-
   if (point) {
-    return {
-      x: Math.round(point.clientX * zoom),
-      y: Math.round(point.clientY * zoom),
-    };
+    return { x: point.clientX, y: point.clientY };
   }
 
   if (!el) {
@@ -28,20 +27,19 @@ export function getNativeMenuPoint(
   const rect = el.getBoundingClientRect();
 
   return {
-    x: Math.round((rect.left + 8) * zoom),
-    y: Math.round((rect.bottom + 4) * zoom),
+    x: rect.left + 8,
+    y: rect.bottom + 4,
   };
 }
 
 export function computeBounds(el: HTMLElement) {
   const rect = el.getBoundingClientRect();
-  const zoom = window.__OPENWORK_ZOOM_FACTOR__ ?? 1;
 
   return {
-    x: Math.round(rect.x * zoom),
-    y: Math.round(rect.y * zoom),
-    width: Math.round(rect.width * zoom),
-    height: Math.round(rect.height * zoom),
+    x: rect.x,
+    y: rect.y,
+    width: rect.width,
+    height: rect.height,
   };
 }
 
